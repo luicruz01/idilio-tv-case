@@ -1,0 +1,248 @@
+# Idilio TV Case Study Configuration
+# Single source of truth for all project parameters
+
+# ------------------------------------------------------------------
+# Data paths configuration
+# ------------------------------------------------------------------
+data_paths:
+  raw: data/raw
+  interim: data/interim
+  processed: data/processed
+  reports_figures: reports/figures
+
+# ------------------------------------------------------------------
+# Session definition parameters
+# ------------------------------------------------------------------
+session_gap_minutes: 30        # Minutes of inactivity to end a session
+windows_days: [7, 30]          # Analysis windows in days (used by feature engineering)
+
+# ------------------------------------------------------------------
+# Event types to count (must match event_type values in events)
+# ------------------------------------------------------------------
+event_counts:
+  - app_open
+  - content_play
+  - content_pause
+  - content_next
+  - exit_player
+
+# ------------------------------------------------------------------
+# Session-level metrics to compute
+# ------------------------------------------------------------------
+session_metrics:
+  - sessions
+  - avg_session_duration
+  - p95_session_duration
+  - events_per_session
+  - plays_per_session
+
+# ------------------------------------------------------------------
+# Derived ratio features (safe division: denominator > 0, else 0.0)
+# ------------------------------------------------------------------
+derived_ratios:
+  - { num: content_pause, den: content_play, name: pauses_per_play }
+  - { num: content_next,  den: content_play, name: next_rate }
+  - { num: exit_player,   den: content_play, name: exit_rate }
+
+# ------------------------------------------------------------------
+# RFM analysis parameters
+# ------------------------------------------------------------------
+rfm:
+  recency_days: true          # Use days since last activity (not windowed)
+  frequency_days: 30          # Frequency window in days (e.g., unique_active_days / 30)
+
+# ------------------------------------------------------------------
+# Categorical features for profiling
+# ------------------------------------------------------------------
+profile_categoricals:
+  - country
+  - device
+  - language
+  - subscription_type
+
+# ------------------------------------------------------------------
+# Target variables (if present in the features dataset)
+# ------------------------------------------------------------------
+targets:
+  churn: churned_30d          # Churn target (30-day window)
+  purchase: will_purchase     # Purchase prediction target
+
+# ------------------------------------------------------------------
+# Feature sets for different modeling tasks
+# ------------------------------------------------------------------
+datasets:
+  # Features for clustering/segmentation (emphasize interpretability)
+  clustering_features:
+    - appopen_30d
+    - play_30d
+    - pauses_per_play_30d
+    - next_rate_30d
+    - exit_rate_30d
+    - sessions_30d
+    - avg_session_duration_30d
+    - events_per_session_30d
+    - unique_active_days_30d
+    - rfm_recency_days
+
+  # Features for supervised learning (pattern supports wildcard expansion)
+  supervised_features:
+    - "*_30d"                 # All 30-day features
+    - country
+    - device
+    - language
+    - subscription_type
+
+# ------------------------------------------------------------------
+# Machine learning configuration
+# ------------------------------------------------------------------
+modeling:
+  test_size: 0.2              # Train/test split ratio
+  cv: 5                       # Cross-validation folds
+  models:                     # Models to train and compare
+    - logreg                  # Logistic regression
+    - random_forest           # Random forest
+# TODO: Add more models as needed (svm, xgboost, etc.)
+# ------------------------------------------------------------------
+# Unsupervised segmentation (clustering) configuration
+# ------------------------------------------------------------------
+segmentation:
+  # Input/Output
+  input_path: "data/processed/clustering_dataset.parquet"
+  figures_dir: "reports/figures/5_clusters"
+  write_labels_csv: true
+  write_profiles_csv: true
+  labels_csv_path: "data/processed/cluster_labels.csv"
+  profiles_csv_path: "data/processed/cluster_profiles.csv"
+
+  # Algorithm selection
+  algorithm: "kmeans"         # { kmeans | gmm | dbscan }
+
+  # Model selection for k-based algorithms (kmeans/gmm)
+  k_selection:
+    k_range: [2, 8]           # inclusive range to evaluate
+    criterion: "silhouette"   # { silhouette | elbow }
+    silhouette_metric: "euclidean"  # for silhouette_score
+    elbow_metric: "inertia"   # for KMeans inertia curve
+    sample_size: 50000        # subsample for metrics if dataset is huge (None = use all)
+
+  # Algorithm-specific parameters
+  kmeans:
+    n_init: "auto"            # or an int like 20 (depends on sklearn version)
+    max_iter: 300
+    tol: 1e-4
+    random_state_from: "preprocessing.random_state"  # reuse global seed
+
+  gmm:
+    covariance_type: "full"   # { full | diag | tied | spherical }
+    reg_covar: 1.0e-6
+    max_iter: 300
+    tol: 1.0e-3
+    n_init: 1                 # number of initializations to try
+    random_state_from: "preprocessing.random_state"
+
+  dbscan:
+    eps: 0.5
+    min_samples: 10
+    metric: "euclidean"
+    leaf_size: 30
+
+  # Dimensionality reduction for visualization only
+  visualization:
+    use_pca: true
+    pca_components: 2
+    pca_whiten: false
+    use_umap: false           # requires umap-learn installed
+    umap:
+      n_neighbors: 30
+      min_dist: 0.1
+      n_components: 2
+      metric: "euclidean"
+      random_state_from: "preprocessing.random_state"
+
+  # Cluster profiling
+  profiling:
+    top_n_features_per_cluster: 10   # how many features to highlight per cluster
+    aggregate: "mean"                # { mean | median }
+
+  # Plotting (falls back to reporting.figures_format if present)
+  figure_format: "png"               # { png | svg }
+# TODO: Add hyperparameter tuning configuration
+# TODO: Add feature selection parameters
+
+# ------------------------------------------------------------------
+# Analytics layer configuration
+# ------------------------------------------------------------------
+analytics:
+  # Dimensions for usage aggregation
+  dimensions:
+    - country
+    - device
+    - language
+    - subscription_type
+  
+  # Percentiles to compute in usage_by_dimension_mv
+  percentiles: [0.5, 0.9, 0.95]
+  
+  # Cluster action rules (thresholds for decision support)
+  cluster_actions:
+    high_exit_rate_threshold: 0.15      # Exit rate > 15% is considered high
+    low_plays_threshold: 10             # Plays < 10 is considered low
+    high_plays_threshold: 50            # Plays > 50 is considered high
+    low_next_rate_threshold: 0.05       # Next rate < 5% is considered low
+    high_sessions_threshold: 20         # Sessions > 20 is considered high
+    good_recency_threshold: 7.0         # Recency < 7 days is considered good (recently active)
+
+# ------------------------------------------------------------------
+# (Optional) Reporting preferences for notebooks
+# ------------------------------------------------------------------
+reporting:
+  figures_format: "png"       # { png | svg }
+
+# ------------------------------------------------------------------
+# Preprocessing rules for building processed datasets
+# ------------------------------------------------------------------
+preprocessing:
+  # General rules
+  id_column: user_id
+  window_suffix: "30d"              # Which window to prioritize if multiple exist
+  remove_duplicates: true           # Drop exact duplicate rows by id+features if found
+
+  # Missing data policy
+  numeric_imputation: zero          # { zero | median | mean }
+  categorical_imputation: most_frequent   # { most_frequent | constant }
+  constant_fill_value: "unknown"    # Used only if categorical_imputation == constant
+
+  # Collinearity / constant features
+  variance_threshold: 0.0           # Drop features with zero variance
+  corr_threshold: 0.95              # Drop one of any pair with |corr| >= threshold
+  prefer_keep:                      # Tie-breaker: prefer keeping these if correlated
+    - plays_30d
+    - sessions_30d
+    - rfm_recency_days
+  force_drop: []                    # Optional manual drop list (exact column names)
+
+  # Clustering dataset rules
+  clustering:
+    include_categoricals: false     # If true, apply OHE to selected categoricals
+    scaler: standard                # { standard | minmax | robust | none }
+    normalize_l2: false             # Optional L2 normalization after scaling
+    feature_list: datasets.clustering_features  # Reference to datasets block
+
+  # Supervised dataset rules
+  supervised:
+    ohe_drop: first                 # { first | if_binary | none }
+    ohe_handle_unknown: ignore      # { ignore | error }
+    scaler: standard                # { standard | minmax | robust | none }
+    include_id_column: true         # Keep id column alongside X and targets in output
+    targets:
+      churn: churned_30d
+      purchase: will_purchase
+    feature_list: datasets.supervised_features  # Reference to datasets block
+
+  # Dtype enforcement (consistency)
+  dtypes:
+    ids_as_string: ["user_id"]
+    categoricals: ["country", "device", "language", "subscription_type"]
+    coerce_errors: true
+
+  random_state: 42

@@ -1,0 +1,125 @@
+-- sql/analytics/usage_by_dimension_mv.sql.j2
+-- Purpose: Daily usage metrics aggregated by dimension (country/device/language/subscription_type)
+-- Type: MATERIALIZED VIEW (for performance and consistency)
+-- Upstream: analytics.user_behavior_daily_mv
+-- Output: analytics.usage_by_dimension_mv
+--
+-- Required Jinja2 context:
+--   schemas.analytics: analytics schema name
+--   params.dimensions: list of dimensions to aggregate by (e.g., ['country', 'device', 'language', 'subscription_type'])
+--   params.percentiles: list of percentiles to compute (e.g., [0.5, 0.9, 0.95])
+--
+-- Grain: (event_date, dimension_name, dimension_value)
+-- Metrics per dimension per day:
+--   - User counts
+--   - Total plays, sessions, events
+--   - Mean and percentile metrics for plays, sessions, events_per_session, avg_session_duration_sec
+--
+-- Refresh policy: Use REFRESH MATERIALIZED VIEW CONCURRENTLY when possible
+-- Indexes: event_date, dimension_name, dimension_value for efficient filtering
+
+-- =============================================================================
+-- DEFENSIVE SCHEMA CREATION
+-- =============================================================================
+
+CREATE SCHEMA IF NOT EXISTS {{ schemas.analytics }};
+
+
+-- =============================================================================
+-- DROP EXISTING MATERIALIZED VIEW (for idempotency)
+-- =============================================================================
+
+DROP MATERIALIZED VIEW IF EXISTS {{ schemas.analytics }}.usage_by_dimension_mv CASCADE;
+
+
+-- =============================================================================
+-- BUILD analytics.usage_by_dimension_mv MATERIALIZED VIEW
+-- =============================================================================
+
+CREATE MATERIALIZED VIEW {{ schemas.analytics }}.usage_by_dimension_mv AS
+
+-- Aggregate by each dimension separately, then UNION ALL
+{% for dimension in params.dimensions %}
+SELECT
+    event_date,
+    '{{ dimension }}' AS dimension_name,
+    COALESCE({{ dimension }}::text, 'unknown') AS dimension_value,
+    
+    -- User counts
+    COUNT(DISTINCT user_id) AS users,
+    
+    -- Total aggregates
+    SUM(play_count)::bigint AS total_plays,
+    SUM(sessions)::bigint AS total_sessions,
+    SUM(events_total)::bigint AS total_events,
+    
+    -- Mean metrics (NULL-safe)
+    AVG(play_count)::numeric(10, 2) AS mean_plays,
+    AVG(sessions)::numeric(10, 2) AS mean_sessions,
+    AVG(NULLIF(events_per_session, 0))::numeric(10, 2) AS mean_events_per_session,
+    AVG(NULLIF(avg_session_duration_sec, 0))::numeric(10, 2) AS mean_avg_session_duration_sec,
+    
+    -- Percentiles for plays
+    {% for p in params.percentiles %}
+    PERCENTILE_CONT({{ p }}) WITHIN GROUP (ORDER BY play_count)::numeric(10, 2) AS p{{ (p * 100)|int }}_plays
+    {%- if not loop.last %},{% endif %}
+    {% endfor %},
+    
+    -- Percentiles for sessions
+    {% for p in params.percentiles %}
+    PERCENTILE_CONT({{ p }}) WITHIN GROUP (ORDER BY sessions)::numeric(10, 2) AS p{{ (p * 100)|int }}_sessions
+    {%- if not loop.last %},{% endif %}
+    {% endfor %},
+    
+    -- Percentiles for events_per_session (filter out NULLs)
+    {% for p in params.percentiles %}
+    PERCENTILE_CONT({{ p }}) WITHIN GROUP (ORDER BY NULLIF(events_per_session, 0))::numeric(10, 2) AS p{{ (p * 100)|int }}_events_per_session
+    {%- if not loop.last %},{% endif %}
+    {% endfor %},
+    
+    -- Percentiles for avg_session_duration_sec (filter out NULLs)
+    {% for p in params.percentiles %}
+    PERCENTILE_CONT({{ p }}) WITHIN GROUP (ORDER BY NULLIF(avg_session_duration_sec, 0))::numeric(10, 2) AS p{{ (p * 100)|int }}_avg_session_duration_sec
+    {%- if not loop.last %},{% endif %}
+    {% endfor %}
+
+FROM {{ schemas.analytics }}.user_behavior_daily_mv
+GROUP BY event_date, {{ dimension }}
+{% if not loop.last %}
+UNION ALL
+{% endif %}
+{% endfor %}
+;
+
+
+-- =============================================================================
+-- CREATE INDEXES FOR EFFICIENT QUERIES
+-- =============================================================================
+
+-- Index on event_date for time-based filtering
+CREATE INDEX IF NOT EXISTS ix_ubd_dim_event_date 
+ON {{ schemas.analytics }}.usage_by_dimension_mv (event_date);
+
+-- Index on dimension_name for dimension-specific queries
+CREATE INDEX IF NOT EXISTS ix_ubd_dim_dimension_name 
+ON {{ schemas.analytics }}.usage_by_dimension_mv (dimension_name);
+
+-- Index on dimension_value for value-specific queries
+CREATE INDEX IF NOT EXISTS ix_ubd_dim_dimension_value 
+ON {{ schemas.analytics }}.usage_by_dimension_mv (dimension_value);
+
+-- Composite index for date + dimension filtering
+CREATE INDEX IF NOT EXISTS ix_ubd_dim_date_dimension 
+ON {{ schemas.analytics }}.usage_by_dimension_mv (event_date, dimension_name);
+
+
+-- =============================================================================
+-- SUCCESS MESSAGE
+-- =============================================================================
+
+-- Materialized view analytics.usage_by_dimension_mv created successfully
+-- Grain: (event_date, dimension_name, dimension_value)
+-- Dimensions: country, device, language, subscription_type (unpivoted)
+-- Refresh using: REFRESH MATERIALIZED VIEW CONCURRENTLY analytics.usage_by_dimension_mv
+-- Use cases: Segmented KPI dashboards, dimension comparison, cohort analysis by dimension
+

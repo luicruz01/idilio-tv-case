@@ -1,0 +1,252 @@
+-- sql/features/user_features.sql.j2
+-- Purpose: Build comprehensive per-user feature table with multiple time windows
+-- Inputs: interim.merged_events, interim.sessions, stg.users
+-- Output: features.user_features (TABLE)
+--
+-- Required Jinja2 context:
+--   schemas.stg: staging schema name
+--   schemas.interim: interim schema name
+--   schemas.features: features schema name
+--   params.windows_days: list of window sizes (e.g., [7, 30])
+--   params.event_counts: list of event types to count (e.g., ['app_open', 'content_play', ...])
+--   params.session_metrics: list of session metrics to compute
+--   params.derived_ratios: list of ratio configs [{num, den, name}, ...]
+--   params.rfm.recency_days: bool - compute days since last activity
+--   params.rfm.frequency_days: int - window for frequency calculation
+--   params.monetization_available: bool - include monetization features if true
+--   params.profile_categoricals: list of categorical columns to include
+--
+-- Features computed per window (suffix: _7d, _30d):
+--   - Event counts by type (app_opens_7d, plays_7d, ...)
+--   - Total events (events_7d)
+--   - Unique active days (unique_active_days_7d)
+--   - Session counts and metrics (sessions_7d, avg_session_duration_7d, ...)
+--   - Derived ratios with safe division (pauses_per_play_7d, ...)
+--
+-- RFM features (not windowed):
+--   - rfm_recency_days: days since last event
+--   - frequency_days_30d: unique active days in frequency window
+--
+-- Monetization features (optional):
+--   - credits_purchased_*, credits_spent_*, episodes_completed_* (per window)
+
+-- =============================================================================
+-- DEFENSIVE SCHEMA CREATION
+-- =============================================================================
+
+CREATE SCHEMA IF NOT EXISTS {{ schemas.features }};
+
+
+-- =============================================================================
+-- DROP EXISTING TABLE (for idempotency)
+-- =============================================================================
+
+DROP TABLE IF EXISTS {{ schemas.features }}.user_features CASCADE;
+
+
+-- =============================================================================
+-- BUILD features.user_features TABLE
+-- =============================================================================
+
+CREATE TABLE {{ schemas.features }}.user_features AS
+WITH users_base AS (
+    -- Base user list with profile categoricals
+    SELECT
+        user_id
+        {% for cat in params.profile_categoricals %}
+        , {{ cat }}
+        {% endfor %}
+    FROM {{ schemas.stg }}.users
+),
+events_base AS (
+    -- Source all events with timestamps for windowing
+    SELECT
+        user_id,
+        event_type,
+        event_timestamp,
+        event_date
+    FROM {{ schemas.interim }}.merged_events
+),
+{% for window in params.windows_days %}
+-- =============================================================================
+-- WINDOW: {{ window }} DAYS
+-- =============================================================================
+
+events_{{ window }}d AS (
+    -- Filter events to {{ window }}-day window
+    SELECT
+        user_id,
+        event_type,
+        event_date
+    FROM events_base
+    WHERE event_timestamp >= (now() - interval '{{ window }} days')
+),
+event_counts_{{ window }}d AS (
+    -- Aggregate event counts by type for {{ window }}-day window
+    SELECT
+        user_id,
+        -- Total events in window
+        COUNT(*) AS events_{{ window }}d,
+        -- Unique active days in window
+        COUNT(DISTINCT event_date) AS unique_active_days_{{ window }}d,
+        {% for event_type in params.event_counts %}
+        -- {{ event_type }} count
+        SUM(CASE WHEN event_type = '{{ event_type }}' THEN 1 ELSE 0 END) AS {{ event_type.replace('content_', '').replace('_', '') }}_{{ window }}d
+        {%- if not loop.last %},{% endif %}
+        {% endfor %}
+    FROM events_{{ window }}d
+    GROUP BY user_id
+),
+sessions_{{ window }}d AS (
+    -- Aggregate session metrics for {{ window }}-day window
+    -- Filter sessions by session_end to capture sessions active in the window
+    SELECT
+        user_id,
+        -- Session counts
+        COUNT(*) AS sessions_{{ window }}d,
+        -- Average session duration
+        AVG(duration_sec)::numeric(10, 2) AS avg_session_duration_{{ window }}d,
+        -- 95th percentile session duration
+        PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY duration_sec)::numeric(10, 2) AS p95_session_duration_{{ window }}d,
+        -- Average events per session
+        AVG(events_count)::numeric(10, 2) AS events_per_session_{{ window }}d,
+        -- Total plays from events_count (placeholder - will be computed as ratio)
+        SUM(events_count) AS total_events_in_sessions_{{ window }}d
+    FROM {{ schemas.interim }}.sessions
+    WHERE session_end >= (now() - interval '{{ window }} days')
+    GROUP BY user_id
+){% if not loop.last %},{% endif %}
+{% endfor %},
+-- =============================================================================
+-- RFM FEATURES (NOT WINDOWED)
+-- =============================================================================
+
+rfm_features AS (
+    -- Compute recency and frequency features
+    SELECT
+        user_id,
+        {% if params.rfm.recency_days %}
+        -- Recency: days since last event
+        EXTRACT(EPOCH FROM (now() - MAX(event_timestamp)))::numeric / 86400.0 AS rfm_recency_days
+        {% else %}
+        NULL AS rfm_recency_days
+        {% endif %}
+    FROM events_base
+    GROUP BY user_id
+)
+{% if params.monetization_available %}
+,
+-- =============================================================================
+-- MONETIZATION FEATURES (OPTIONAL)
+-- =============================================================================
+
+{% for window in params.windows_days %}
+monetization_{{ window }}d AS (
+    -- Placeholder for monetization metrics in {{ window }}-day window
+    -- NOTE: This section requires columns like 'credits_purchased', 'credits_spent', 
+    --       'episodes_completed' in events_base or a separate monetization source
+    SELECT
+        user_id,
+        0 AS credits_purchased_{{ window }}d,  -- TODO: Replace with actual logic
+        0 AS credits_spent_{{ window }}d,      -- TODO: Replace with actual logic
+        0 AS episodes_completed_{{ window }}d  -- TODO: Replace with actual logic
+    FROM events_{{ window }}d
+    GROUP BY user_id
+){% if not loop.last %},{% endif %}
+{% endfor %}
+{% endif %}
+
+-- =============================================================================
+-- FINAL SELECT: JOIN ALL FEATURES
+-- =============================================================================
+
+SELECT
+    u.user_id
+    
+    -- Profile categoricals
+    {% for cat in params.profile_categoricals %}
+    , u.{{ cat }}
+    {% endfor %}
+    
+    -- RFM features
+    , rfm.rfm_recency_days
+    
+    {% for window in params.windows_days %}
+    -- {{ window }}-day window features
+    , COALESCE(ec{{ window }}.events_{{ window }}d, 0) AS events_{{ window }}d
+    , COALESCE(ec{{ window }}.unique_active_days_{{ window }}d, 0) AS unique_active_days_{{ window }}d
+    
+    -- Event type counts
+    {% for event_type in params.event_counts %}
+    , COALESCE(ec{{ window }}.{{ event_type.replace('content_', '').replace('_', '') }}_{{ window }}d, 0) AS {{ event_type.replace('content_', '').replace('_', '') }}_{{ window }}d
+    {% endfor %}
+    
+    -- Session metrics
+    , COALESCE(s{{ window }}.sessions_{{ window }}d, 0) AS sessions_{{ window }}d
+    , s{{ window }}.avg_session_duration_{{ window }}d
+    , s{{ window }}.p95_session_duration_{{ window }}d
+    , s{{ window }}.events_per_session_{{ window }}d
+    
+    -- Plays per session (safe division)
+    , (COALESCE(ec{{ window }}.play_{{ window }}d, 0)::double precision / 
+       NULLIF(s{{ window }}.sessions_{{ window }}d, 0)) AS plays_per_session_{{ window }}d
+    
+    -- Derived ratios (safe division)
+    {% for ratio in params.derived_ratios %}
+    , (COALESCE(ec{{ window }}.{{ ratio.num.replace('content_', '').replace('_', '') }}_{{ window }}d, 0)::double precision / 
+       NULLIF(ec{{ window }}.{{ ratio.den.replace('content_', '').replace('_', '') }}_{{ window }}d, 0)) AS {{ ratio.name }}_{{ window }}d
+    {% endfor %}
+    
+    {% if params.monetization_available %}
+    -- Monetization features
+    , m{{ window }}.credits_purchased_{{ window }}d
+    , m{{ window }}.credits_spent_{{ window }}d
+    , m{{ window }}.episodes_completed_{{ window }}d
+    {% endif %}
+    {% endfor %}
+
+FROM users_base u
+
+-- Join RFM features
+LEFT JOIN rfm_features rfm ON rfm.user_id = u.user_id
+
+{% for window in params.windows_days %}
+-- Join {{ window }}-day event counts
+LEFT JOIN event_counts_{{ window }}d ec{{ window }} ON ec{{ window }}.user_id = u.user_id
+
+-- Join {{ window }}-day session metrics
+LEFT JOIN sessions_{{ window }}d s{{ window }} ON s{{ window }}.user_id = u.user_id
+
+{% if params.monetization_available %}
+-- Join {{ window }}-day monetization features
+LEFT JOIN monetization_{{ window }}d m{{ window }} ON m{{ window }}.user_id = u.user_id
+{% endif %}
+{% endfor %}
+;
+
+
+-- =============================================================================
+-- CREATE INDEXES FOR EFFICIENT QUERIES
+-- =============================================================================
+
+-- Primary index on user_id for lookups
+CREATE INDEX IF NOT EXISTS ix_features_user_features_user_id 
+ON {{ schemas.features }}.user_features (user_id);
+
+-- Optional composite indexes for common query patterns
+-- Uncomment and customize as needed:
+-- CREATE INDEX IF NOT EXISTS ix_features_user_features_country_device 
+-- ON {{ schemas.features }}.user_features (country, device);
+
+-- CREATE INDEX IF NOT EXISTS ix_features_user_features_recency 
+-- ON {{ schemas.features }}.user_features (rfm_recency_days);
+
+
+-- =============================================================================
+-- SUCCESS MESSAGE
+-- =============================================================================
+
+-- Table features.user_features created successfully with windowed features
+-- Naming convention: {feature}_{window}d (e.g., plays_30d, sessions_7d)
+-- Safe division used via NULLIF to prevent divide-by-zero errors
+

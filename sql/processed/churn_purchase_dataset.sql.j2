@@ -1,0 +1,134 @@
+-- sql/processed/churn_purchase_dataset.sql.j2
+-- Purpose: Build processed supervised learning dataset from features.user_features
+-- Inputs: features.user_features
+-- Output: processed.churn_purchase_dataset (TABLE)
+--
+-- Required Jinja2 context:
+--   schemas.features: features schema name
+--   schemas.processed: processed schema name
+--   params.id_column: identifier column (e.g., 'user_id')
+--   params.features: list of feature column names (expanded wildcards)
+--   params.targets: dict of target names -> column names (e.g., {'churn': 'churned_30d', 'purchase': 'will_purchase'})
+--   params.categoricals: list of categorical column names
+--   params.ohe_in_sql: true | false (whether to one-hot encode in SQL)
+--   params.ohe_drop: 'first' | 'if_binary' | 'none' (OHE drop strategy)
+--   params.ohe_map: dict of categorical -> list of values (only if ohe_in_sql == true)
+--
+-- Processing steps:
+--   1. Select features and targets from features.user_features
+--   2. If ohe_in_sql == true: one-hot encode categoricals in SQL
+--   3. Otherwise: leave categoricals as-is for Python OHE
+--   4. Create indexes for efficient querying
+--
+-- =============================================================================
+-- DEFENSIVE SCHEMA CREATION
+-- =============================================================================
+
+CREATE SCHEMA IF NOT EXISTS {{ schemas.processed }};
+
+
+-- =============================================================================
+-- DROP EXISTING TABLE (for idempotency)
+-- =============================================================================
+
+DROP TABLE IF EXISTS {{ schemas.processed }}.churn_purchase_dataset CASCADE;
+
+
+-- =============================================================================
+-- BUILD processed.churn_purchase_dataset TABLE
+-- =============================================================================
+
+CREATE TABLE {{ schemas.processed }}.churn_purchase_dataset AS
+WITH src AS (
+    -- Source: feature table with selected features and targets
+    SELECT
+        {{ params.id_column }}
+        {% for feature in params.features %}
+        , {{ feature }}
+        {% endfor %}
+        {% for target_name, target_col in params.targets.items() %}
+        -- Target: {{ target_name }}
+        , {{ target_col }}
+        {% endfor %}
+    FROM {{ schemas.features }}.user_features
+)
+
+{% if params.ohe_in_sql %}
+-- =============================================================================
+-- ONE-HOT ENCODING IN SQL (ohe_in_sql == true)
+-- =============================================================================
+
+SELECT
+    {{ params.id_column }}
+    
+    -- Numeric features (non-categorical)
+    {% for feature in params.features %}
+    {% if feature not in params.categoricals %}
+    , {{ feature }}
+    {% endif %}
+    {% endfor %}
+    
+    -- One-hot encoded categorical features
+    {% for categorical in params.categoricals %}
+    {% if categorical in params.ohe_map %}
+    {% set values = params.ohe_map[categorical] %}
+    {% set drop_first = (params.ohe_drop == 'first') or (params.ohe_drop == 'if_binary' and values|length == 2) %}
+    {% for value in values %}
+    {% if not (drop_first and loop.first) %}
+    -- OHE: {{ categorical }} == '{{ value }}'
+    , CASE WHEN {{ categorical }} = '{{ value }}' THEN 1 ELSE 0 END AS {{ categorical }}__{{ value }}
+    {% endif %}
+    {% endfor %}
+    {% endif %}
+    {% endfor %}
+    
+    -- Target variables
+    {% for target_name, target_col in params.targets.items() %}
+    , {{ target_col }}
+    {% endfor %}
+
+FROM src
+
+{% else %}
+-- =============================================================================
+-- NO SQL OHE (ohe_in_sql == false) - Python will handle encoding
+-- =============================================================================
+
+SELECT
+    {{ params.id_column }}
+    
+    -- All features including categoricals (as-is)
+    {% for feature in params.features %}
+    , {{ feature }}
+    {% endfor %}
+    
+    -- Target variables
+    {% for target_name, target_col in params.targets.items() %}
+    , {{ target_col }}
+    {% endfor %}
+
+FROM src
+
+{% endif %}
+;
+
+
+-- =============================================================================
+-- CREATE INDEXES FOR EFFICIENT QUERIES
+-- =============================================================================
+
+-- Primary index on identifier column for lookups
+CREATE INDEX IF NOT EXISTS ix_processed_churn_purchase_dataset_user_id 
+ON {{ schemas.processed }}.churn_purchase_dataset ({{ params.id_column }});
+
+
+-- =============================================================================
+-- SUCCESS MESSAGE
+-- =============================================================================
+
+-- Table processed.churn_purchase_dataset created successfully
+-- OHE in SQL: {{ params.ohe_in_sql }}
+-- Features: {{ params.features | length }} columns
+-- Targets: {{ params.targets.keys() | list }}
+
+

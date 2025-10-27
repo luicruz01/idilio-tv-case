@@ -1,0 +1,123 @@
+-- sql/interim/merged_events.sql.j2
+-- Purpose: Create cleaned, time-augmented, join-friendly events table
+-- Inputs: stg.events, stg.users
+-- Output: interim.merged_events (MATERIALIZED VIEW)
+--
+-- Required Jinja2 context:
+--   schemas.stg: staging schema name
+--   schemas.interim: interim schema name
+--   params.lower_bound_ts: earliest acceptable timestamp (e.g., '2000-01-01')
+--   params.upper_bound_offset_days: future offset for timestamp validation (e.g., 1)
+--   params.accepted_event_types: list of valid event types (optional, can be empty)
+--   params.include_orphans: true|false (default true) - whether to include events without matching users
+--
+-- Transformations:
+--   - Join events with users to enrich with user attributes
+--   - Apply temporal bounds filtering
+--   - Optional event type filtering
+--   - Derive event_date and event_month for easier aggregation
+--   - Create indexes for efficient queries
+
+-- =============================================================================
+-- DEFENSIVE SCHEMA CREATION
+-- =============================================================================
+
+CREATE SCHEMA IF NOT EXISTS {{ schemas.interim }};
+
+
+-- =============================================================================
+-- DROP EXISTING MATERIALIZED VIEW (for idempotency)
+-- =============================================================================
+
+DROP MATERIALIZED VIEW IF EXISTS {{ schemas.interim }}.merged_events CASCADE;
+
+
+-- =============================================================================
+-- CREATE MATERIALIZED VIEW: interim.merged_events
+-- =============================================================================
+
+CREATE MATERIALIZED VIEW {{ schemas.interim }}.merged_events AS
+WITH events_filtered AS (
+    -- Source events from staging with temporal bounds
+    SELECT
+        e.user_id,
+        e.event_type,
+        e.event_timestamp,
+        e.event_uuid
+    FROM {{ schemas.stg }}.events e
+    WHERE
+        -- Apply temporal bounds: exclude events before lower_bound or too far in the future
+        e.event_timestamp >= '{{ params.lower_bound_ts }}'::timestamptz
+        AND e.event_timestamp < (now() + ({{ params.upper_bound_offset_days }} || ' days')::interval)
+        {% if params.accepted_event_types and params.accepted_event_types|length > 0 %}
+        -- Optional: filter by accepted event types
+        AND e.event_type IN (
+            {%- for event_type in params.accepted_event_types -%}
+            '{{ event_type }}'{% if not loop.last %}, {% endif %}
+            {%- endfor -%}
+        )
+        {% endif %}
+),
+users_enriched AS (
+    -- Source users from staging
+    SELECT
+        u.user_id,
+        u.country,
+        u.device,
+        u.language,
+        u.subscription_type,
+        u.age,
+        u.signup_date,
+        u.last_active_date
+    FROM {{ schemas.stg }}.users u
+)
+SELECT
+    -- Core event identifiers
+    e.user_id,
+    e.event_type,
+    e.event_timestamp,
+    e.event_uuid,
+    
+    -- Derived temporal dimensions for easier aggregation
+    date_trunc('day', e.event_timestamp)::date AS event_date,
+    date_trunc('month', e.event_timestamp)::date AS event_month,
+    
+    -- User attributes (will be NULL for orphan events if include_orphans = true)
+    u.country,
+    u.device,
+    u.language,
+    u.subscription_type,
+    u.age,
+    u.signup_date,
+    u.last_active_date
+FROM events_filtered e
+{% if params.include_orphans == false %}
+-- Inner join: only keep events with matching users
+INNER JOIN users_enriched u ON u.user_id = e.user_id
+{% else %}
+-- Left join: keep all events, even if no matching user (orphans will have NULL user attributes)
+LEFT JOIN users_enriched u ON u.user_id = e.user_id
+{% endif %}
+;
+
+
+-- =============================================================================
+-- CREATE INDEXES FOR EFFICIENT QUERIES
+-- =============================================================================
+
+-- Index on user_id for user-level aggregations
+CREATE INDEX IF NOT EXISTS ix_interim_merged_events_user_id 
+ON {{ schemas.interim }}.merged_events (user_id);
+
+-- Index on event_timestamp for temporal queries and sessionization
+CREATE INDEX IF NOT EXISTS ix_interim_merged_events_ts 
+ON {{ schemas.interim }}.merged_events (event_timestamp);
+
+-- Index on event_type for event-type filtering
+CREATE INDEX IF NOT EXISTS ix_interim_merged_events_type 
+ON {{ schemas.interim }}.merged_events (event_type);
+
+-- Composite index on (user_id, event_timestamp) for sessionization queries
+CREATE INDEX IF NOT EXISTS ix_interim_merged_events_user_ts 
+ON {{ schemas.interim }}.merged_events (user_id, event_timestamp);
+

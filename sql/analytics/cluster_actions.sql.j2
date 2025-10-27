@@ -1,0 +1,137 @@
+-- sql/analytics/cluster_actions.sql.j2
+-- Purpose: Provide simple rules mapping cluster characteristics to suggested actions
+-- Type: VIEW (always current, lightweight)
+-- Upstream: analytics.cluster_summary
+-- Output: analytics.cluster_actions
+--
+-- Required Jinja2 context:
+--   schemas.analytics: analytics schema name
+--   params.cluster_actions: dict with thresholds for action rules
+--     - high_exit_rate_threshold: float (e.g., 0.15)
+--     - low_plays_threshold: int (e.g., 10)
+--     - high_plays_threshold: int (e.g., 50)
+--     - low_next_rate_threshold: float (e.g., 0.05)
+--     - high_sessions_threshold: int (e.g., 20)
+--     - good_recency_threshold: float (days, e.g., 7.0)
+--
+-- Grain: (cluster_label)
+-- Output per cluster:
+--   - Primary action recommendation
+--   - Supporting metrics used in decision
+--   - Threshold values for transparency
+--   - Plain-language rationale
+--
+-- Use cases: Business decision support, cluster-based campaigns, product improvement prioritization
+
+-- =============================================================================
+-- DEFENSIVE SCHEMA CREATION
+-- =============================================================================
+
+CREATE SCHEMA IF NOT EXISTS {{ schemas.analytics }};
+
+
+-- =============================================================================
+-- CREATE OR REPLACE VIEW
+-- =============================================================================
+
+CREATE OR REPLACE VIEW {{ schemas.analytics }}.cluster_actions AS
+SELECT
+    cluster_label,
+    cluster_size,
+    
+    -- Supporting metrics for action rules
+    mean_plays_30d,
+    mean_sessions_30d,
+    mean_exit_rate_30d,
+    mean_next_rate_30d,
+    mean_rfm_recency_days,
+    mean_avg_session_duration_30d,
+    
+    -- Action recommendation (rule-based)
+    CASE
+        -- Rule 1: High exit rate + Low plays → Investigate playback UX
+        WHEN mean_exit_rate_30d > {{ params.cluster_actions.high_exit_rate_threshold }}
+             AND mean_plays_30d < {{ params.cluster_actions.low_plays_threshold }}
+        THEN 'Investigate playback UX / prefetch'
+        
+        -- Rule 2: High plays + Low next rate → Improve recommendations
+        WHEN mean_plays_30d > {{ params.cluster_actions.high_plays_threshold }}
+             AND mean_next_rate_30d < {{ params.cluster_actions.low_next_rate_threshold }}
+        THEN 'Improve recommendations'
+        
+        -- Rule 3: High sessions + Good recency → Upsell premium
+        WHEN mean_sessions_30d > {{ params.cluster_actions.high_sessions_threshold }}
+             AND mean_rfm_recency_days < {{ params.cluster_actions.good_recency_threshold }}
+        THEN 'Upsell premium / credits'
+        
+        -- Rule 4: Low plays + Good recency → Re-engagement campaign
+        WHEN mean_plays_30d < {{ params.cluster_actions.low_plays_threshold }}
+             AND mean_rfm_recency_days < {{ params.cluster_actions.good_recency_threshold }}
+        THEN 'Re-engagement campaign (push notifications)'
+        
+        -- Rule 5: High exit rate (regardless of plays) → Content quality audit
+        WHEN mean_exit_rate_30d > {{ params.cluster_actions.high_exit_rate_threshold }}
+        THEN 'Content quality audit'
+        
+        -- Default: Monitor
+        ELSE 'Monitor (no immediate action)'
+    END AS primary_action,
+    
+    -- Rationale (plain language)
+    CASE
+        WHEN mean_exit_rate_30d > {{ params.cluster_actions.high_exit_rate_threshold }}
+             AND mean_plays_30d < {{ params.cluster_actions.low_plays_threshold }}
+        THEN 'High exit rate (' || ROUND(mean_exit_rate_30d::numeric, 2) || ') with low plays (' || ROUND(mean_plays_30d::numeric, 0) || '). Users may be experiencing playback issues or poor initial content quality.'
+        
+        WHEN mean_plays_30d > {{ params.cluster_actions.high_plays_threshold }}
+             AND mean_next_rate_30d < {{ params.cluster_actions.low_next_rate_threshold }}
+        THEN 'High plays (' || ROUND(mean_plays_30d::numeric, 0) || ') but low next rate (' || ROUND(mean_next_rate_30d::numeric, 2) || '). Users are engaged but not discovering new content effectively.'
+        
+        WHEN mean_sessions_30d > {{ params.cluster_actions.high_sessions_threshold }}
+             AND mean_rfm_recency_days < {{ params.cluster_actions.good_recency_threshold }}
+        THEN 'High sessions (' || ROUND(mean_sessions_30d::numeric, 0) || ') with good recency (' || ROUND(mean_rfm_recency_days::numeric, 1) || ' days). Power users likely to convert to premium.'
+        
+        WHEN mean_plays_30d < {{ params.cluster_actions.low_plays_threshold }}
+             AND mean_rfm_recency_days < {{ params.cluster_actions.good_recency_threshold }}
+        THEN 'Low plays (' || ROUND(mean_plays_30d::numeric, 0) || ') but recently active (' || ROUND(mean_rfm_recency_days::numeric, 1) || ' days). Users may need nudging to re-engage.'
+        
+        WHEN mean_exit_rate_30d > {{ params.cluster_actions.high_exit_rate_threshold }}
+        THEN 'High exit rate (' || ROUND(mean_exit_rate_30d::numeric, 2) || '). Content may not be meeting expectations or quality issues present.'
+        
+        ELSE 'Cluster metrics within normal ranges. Continue monitoring for changes.'
+    END AS rationale,
+    
+    -- Thresholds used (for transparency)
+    '{{ params.cluster_actions.high_exit_rate_threshold }}' AS threshold_high_exit_rate,
+    '{{ params.cluster_actions.low_plays_threshold }}' AS threshold_low_plays,
+    '{{ params.cluster_actions.high_plays_threshold }}' AS threshold_high_plays,
+    '{{ params.cluster_actions.low_next_rate_threshold }}' AS threshold_low_next_rate,
+    '{{ params.cluster_actions.high_sessions_threshold }}' AS threshold_high_sessions,
+    '{{ params.cluster_actions.good_recency_threshold }}' AS threshold_good_recency
+
+FROM {{ schemas.analytics }}.cluster_summary
+ORDER BY cluster_label
+;
+
+
+-- =============================================================================
+-- SUCCESS MESSAGE
+-- =============================================================================
+
+-- View analytics.cluster_actions created successfully
+-- Grain: (cluster_label) - one row per cluster
+-- Use cases:
+--   1. Business decision support: SELECT primary_action, rationale FROM analytics.cluster_actions;
+--   2. Campaign planning: Filter clusters by primary_action for targeted campaigns
+--   3. Product roadmap: Prioritize improvements based on most common actions
+--
+-- Rule-based actions:
+--   - Investigate playback UX: High exit rate + low plays
+--   - Improve recommendations: High plays + low next rate
+--   - Upsell premium: High sessions + good recency
+--   - Re-engagement campaign: Low plays + good recency
+--   - Content quality audit: High exit rate
+--   - Monitor: Default fallback
+--
+-- Thresholds are config-driven and documented in threshold_* columns for transparency
+

@@ -1,0 +1,2 @@
+target,n_total,n_positive,n_negative,positive_rate,baseline_accuracy,evaluated_at
+purchase,5000,886,4114,0.1772,0.8228,2025-10-26T17:30:45.318059

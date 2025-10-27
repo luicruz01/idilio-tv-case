@@ -1,0 +1,279 @@
+-- sql/stg/users_events_cast.sql.j2
+-- Purpose: Transform raw.users and raw.events into cleaned staging tables
+-- Output: stg.users and stg.events (TABLEs with indexes)
+-- Idempotent: Safe to run multiple times (CREATE OR REPLACE TABLE)
+--
+-- Required Jinja2 context:
+--   schemas.raw, schemas.stg: schema names
+--   params.lower_bound_ts: earliest acceptable timestamp (e.g., '2000-01-01')
+--   params.upper_bound_offset_days: future offset for timestamp validation (e.g., 1)
+--   params.accepted_event_types: list of valid event types (or empty list for all)
+--   params.input_timezone: timezone of incoming data (e.g., 'UTC')
+--   params.target_timezone: target timezone for normalization (e.g., 'UTC')
+--   params.case_sensitive_ids: boolean, if false then lowercase IDs
+--
+-- Transformations applied:
+--   - Type casting and trimming
+--   - String normalization (trim, lower for categories)
+--   - Timezone normalization to UTC
+--   - Deduplication (events: by event_uuid if present, else composite key)
+--   - Data quality filters (timestamp bounds, valid event types)
+--   - Referential integrity hints (optional orphan filtering)
+
+-- =============================================================================
+-- DEFENSIVE SCHEMA CREATION
+-- =============================================================================
+
+CREATE SCHEMA IF NOT EXISTS {{ schemas.stg }};
+
+
+-- =============================================================================
+-- SECTION A: stg.users
+-- =============================================================================
+
+-- Transform raw.users into cleaned staging table with:
+--   - Normalized IDs and categorical fields
+--   - Timezone-normalized timestamps
+--   - Data quality filters
+
+-- Drop and recreate for idempotency (PostgreSQL doesn't support CREATE OR REPLACE TABLE)
+DROP TABLE IF EXISTS {{ schemas.stg }}.users CASCADE;
+
+CREATE TABLE {{ schemas.stg }}.users AS
+WITH src_users AS (
+    -- Source all raw user records
+    SELECT 
+        user_id,
+        signup_date,
+        last_active_date,
+        country,
+        subscription_type,
+        device,
+        language,
+        age
+    FROM {{ schemas.raw }}.users
+),
+
+cleaned_users AS (
+    -- Apply type casting, trimming, and normalization
+    SELECT
+        -- User ID: trim and optionally lowercase
+        {% if params.case_sensitive_ids %}
+        TRIM(user_id)::TEXT AS user_id,
+        {% else %}
+        LOWER(TRIM(user_id))::TEXT AS user_id,
+        {% endif %}
+        
+        -- Timestamps: cast to timestamptz and normalize to target timezone
+        -- If input is already timestamptz, AT TIME ZONE converts to target
+        -- If input is date or text, ::timestamptz coerces it first
+        (signup_date AT TIME ZONE '{{ params.input_timezone }}' 
+            AT TIME ZONE '{{ params.target_timezone }}')::TIMESTAMPTZ AS signup_date,
+        
+        (last_active_date AT TIME ZONE '{{ params.input_timezone }}' 
+            AT TIME ZONE '{{ params.target_timezone }}')::TIMESTAMPTZ AS last_active_date,
+        
+        -- Categorical fields: trim, lowercase, nullify empty strings
+        NULLIF(LOWER(TRIM(country)), '')::TEXT AS country,
+        NULLIF(LOWER(TRIM(subscription_type)), '')::TEXT AS subscription_type,
+        NULLIF(LOWER(TRIM(device)), '')::TEXT AS device,
+        NULLIF(LOWER(TRIM(language)), '')::TEXT AS language,
+        
+        -- Numeric fields: cast as-is
+        age::INTEGER AS age
+        
+    FROM src_users
+    WHERE user_id IS NOT NULL  -- Require non-null ID
+),
+
+validated_users AS (
+    -- Filter out records with invalid temporal relationships
+    -- Note: Records where last_active < signup could be logged separately
+    -- For now, we exclude them to maintain data quality
+    SELECT *
+    FROM cleaned_users
+    WHERE 
+        signup_date IS NOT NULL
+        AND last_active_date IS NOT NULL
+        AND last_active_date >= signup_date  -- Basic temporal consistency check
+)
+
+SELECT * FROM validated_users;
+
+-- Add comments for clarity
+COMMENT ON TABLE {{ schemas.stg }}.users IS 
+    'Staging table: cleaned user demographics with normalized timestamps and categories';
+COMMENT ON COLUMN {{ schemas.stg }}.users.user_id IS 
+    'Normalized user identifier (trimmed, optionally lowercased)';
+COMMENT ON COLUMN {{ schemas.stg }}.users.signup_date IS 
+    'User signup timestamp (UTC-normalized)';
+COMMENT ON COLUMN {{ schemas.stg }}.users.last_active_date IS 
+    'Last recorded activity timestamp (UTC-normalized)';
+
+
+-- Create indexes for efficient querying
+CREATE INDEX IF NOT EXISTS ix_stg_users_user_id 
+    ON {{ schemas.stg }}.users (user_id);
+
+CREATE INDEX IF NOT EXISTS ix_stg_users_signup 
+    ON {{ schemas.stg }}.users (signup_date);
+
+CREATE INDEX IF NOT EXISTS ix_stg_users_last_active 
+    ON {{ schemas.stg }}.users (last_active_date);
+
+
+-- =============================================================================
+-- SECTION B: stg.events
+-- =============================================================================
+
+-- Transform raw.events into cleaned staging table with:
+--   - Normalized IDs and event types
+--   - Timezone-normalized timestamps
+--   - Temporal and categorical filters
+--   - Deduplication by event_uuid or composite key
+
+-- Drop and recreate for idempotency (PostgreSQL doesn't support CREATE OR REPLACE TABLE)
+DROP TABLE IF EXISTS {{ schemas.stg }}.events CASCADE;
+
+CREATE TABLE {{ schemas.stg }}.events AS
+WITH src_events AS (
+    -- Source all raw event records
+    SELECT 
+        event_id,
+        event_uuid,
+        user_id,
+        event_type,
+        event_timestamp
+    FROM {{ schemas.raw }}.events
+),
+
+cleaned_events AS (
+    -- Apply type casting, trimming, and normalization
+    SELECT
+        event_id,
+        
+        -- Event UUID: trim and lowercase if present
+        {% if params.case_sensitive_ids %}
+        TRIM(event_uuid::TEXT)::UUID AS event_uuid,
+        {% else %}
+        LOWER(TRIM(event_uuid::TEXT))::UUID AS event_uuid,
+        {% endif %}
+        
+        -- User ID: match the same normalization as users table
+        {% if params.case_sensitive_ids %}
+        TRIM(user_id)::TEXT AS user_id,
+        {% else %}
+        LOWER(TRIM(user_id))::TEXT AS user_id,
+        {% endif %}
+        
+        -- Event type: trim and lowercase
+        LOWER(TRIM(event_type))::TEXT AS event_type,
+        
+        -- Event timestamp: normalize to target timezone
+        (event_timestamp AT TIME ZONE '{{ params.input_timezone }}' 
+            AT TIME ZONE '{{ params.target_timezone }}')::TIMESTAMPTZ AS event_timestamp
+        
+    FROM src_events
+    WHERE 
+        user_id IS NOT NULL  -- Require non-null user_id
+        AND event_type IS NOT NULL  -- Require non-null event type
+        AND event_timestamp IS NOT NULL  -- Require non-null timestamp
+),
+
+filtered_events AS (
+    -- Apply temporal bounds and event type filters
+    SELECT *
+    FROM cleaned_events
+    WHERE 
+        -- Temporal bounds: exclude events outside reasonable range
+        event_timestamp >= '{{ params.lower_bound_ts }}'::TIMESTAMPTZ
+        AND event_timestamp < (NOW() + ({{ params.upper_bound_offset_days }} || ' days')::INTERVAL)
+        
+        -- Event type filter: if accepted_event_types is provided and non-empty, filter
+        {% if params.accepted_event_types and params.accepted_event_types|length > 0 %}
+        AND event_type IN (
+            {%- for event_type in params.accepted_event_types -%}
+            '{{ event_type }}'
+            {%- if not loop.last -%}, {% endif -%}
+            {%- endfor -%}
+        )
+        {% endif %}
+),
+
+deduplicated_events AS (
+    -- Deduplication strategy:
+    -- 1. If event_uuid is present, use it as primary key (keep latest by timestamp)
+    -- 2. Otherwise, deduplicate on composite key (user_id, event_type, event_timestamp)
+    SELECT
+        event_id,
+        event_uuid,
+        user_id,
+        event_type,
+        event_timestamp,
+        ROW_NUMBER() OVER (
+            PARTITION BY COALESCE(event_uuid::TEXT, user_id || event_type || event_timestamp::TEXT)
+            ORDER BY event_timestamp DESC, event_id DESC
+        ) AS row_num
+    FROM filtered_events
+),
+
+final_events AS (
+    -- Keep only the first row per deduplicated group
+    SELECT
+        event_id,
+        event_uuid,
+        user_id,
+        event_type,
+        event_timestamp
+    FROM deduplicated_events
+    WHERE row_num = 1
+)
+
+-- Optional: Filter orphan events (events with no matching user)
+-- By default, we keep all events for maximum flexibility
+-- Analysts can apply this filter downstream if needed
+-- Uncomment the following to enable orphan filtering:
+/*
+, with_user_check AS (
+    SELECT e.*
+    FROM final_events e
+    INNER JOIN {{ schemas.stg }}.users u 
+        ON e.user_id = u.user_id
+)
+SELECT * FROM with_user_check;
+*/
+
+-- Default: keep all events (no orphan filtering)
+SELECT * FROM final_events;
+
+
+-- Add comments for clarity
+COMMENT ON TABLE {{ schemas.stg }}.events IS 
+    'Staging table: cleaned behavioral events with normalized timestamps, deduplicated';
+COMMENT ON COLUMN {{ schemas.stg }}.events.event_id IS 
+    'Original event ID from raw table (may not be sequential after dedup)';
+COMMENT ON COLUMN {{ schemas.stg }}.events.event_uuid IS 
+    'Unique event identifier for deduplication (if present)';
+COMMENT ON COLUMN {{ schemas.stg }}.events.user_id IS 
+    'Normalized user identifier (matches stg.users)';
+COMMENT ON COLUMN {{ schemas.stg }}.events.event_type IS 
+    'Normalized event type (trimmed, lowercased)';
+COMMENT ON COLUMN {{ schemas.stg }}.events.event_timestamp IS 
+    'Event occurrence timestamp (UTC-normalized, bounded)';
+
+
+-- Create indexes for efficient querying
+CREATE INDEX IF NOT EXISTS ix_stg_events_user_id 
+    ON {{ schemas.stg }}.events (user_id);
+
+CREATE INDEX IF NOT EXISTS ix_stg_events_ts 
+    ON {{ schemas.stg }}.events (event_timestamp);
+
+CREATE INDEX IF NOT EXISTS ix_stg_events_type 
+    ON {{ schemas.stg }}.events (event_type);
+
+-- Optional: create unique index on event_uuid if it exists
+CREATE UNIQUE INDEX IF NOT EXISTS ix_stg_events_event_uuid 
+    ON {{ schemas.stg }}.events (event_uuid)
+    WHERE event_uuid IS NOT NULL;
+

@@ -1,0 +1,138 @@
+-- sql/interim/sessions.sql.j2
+-- Purpose: Sessionize events per user by time gap; compute session metrics
+-- Input: interim.merged_events
+-- Output: interim.sessions (MATERIALIZED VIEW)
+--
+-- Required Jinja2 context:
+--   schemas.interim: interim schema name
+--   params.session_gap_minutes: e.g., 30 (minutes of inactivity to end a session)
+--   params.min_events_per_session: e.g., 1 (optional; default 1) - minimum events to count as a session
+--
+-- Sessionization logic:
+--   1. Order events by user_id, event_timestamp
+--   2. Flag new session when gap from previous event > session_gap_minutes
+--   3. Use cumulative sum to assign session sequence number per user
+--   4. Aggregate by (user_id, session_seq) to compute session metrics
+--
+-- Output columns:
+--   - user_id: user identifier
+--   - session_id: stable session identifier (user_id:session_seq)
+--   - session_start: timestamp of first event in session
+--   - session_end: timestamp of last event in session
+--   - duration_sec: session duration in seconds
+--   - events_count: number of events in session
+
+-- =============================================================================
+-- DEFENSIVE SCHEMA CREATION
+-- =============================================================================
+
+CREATE SCHEMA IF NOT EXISTS {{ schemas.interim }};
+
+
+-- =============================================================================
+-- DROP EXISTING MATERIALIZED VIEW (for idempotency)
+-- =============================================================================
+
+DROP MATERIALIZED VIEW IF EXISTS {{ schemas.interim }}.sessions CASCADE;
+
+
+-- =============================================================================
+-- CREATE MATERIALIZED VIEW: interim.sessions
+-- =============================================================================
+
+CREATE MATERIALIZED VIEW {{ schemas.interim }}.sessions AS
+WITH base AS (
+    -- Source events from interim.merged_events, ordered for sessionization
+    SELECT
+        user_id,
+        event_timestamp
+    FROM {{ schemas.interim }}.merged_events
+    ORDER BY user_id, event_timestamp
+),
+gap_detection AS (
+    -- Detect session boundaries using time gap logic
+    -- Flag a new session when:
+    --   1. First event for this user (LAG returns NULL)
+    --   2. Gap from previous event exceeds session_gap_minutes
+    SELECT
+        user_id,
+        event_timestamp,
+        CASE
+            -- First event for this user: start a new session
+            WHEN LAG(event_timestamp) OVER (PARTITION BY user_id ORDER BY event_timestamp) IS NULL 
+                THEN 1
+            -- Gap exceeds threshold: start a new session
+            WHEN EXTRACT(EPOCH FROM (
+                event_timestamp - LAG(event_timestamp) OVER (PARTITION BY user_id ORDER BY event_timestamp)
+            )) > ({{ params.session_gap_minutes }} * 60)
+                THEN 1
+            -- Otherwise: continue current session
+            ELSE 0
+        END AS is_new_session
+    FROM base
+),
+session_assignment AS (
+    -- Assign monotonically increasing session sequence number per user
+    -- Using cumulative sum of is_new_session flags
+    SELECT
+        user_id,
+        event_timestamp,
+        SUM(is_new_session) OVER (
+            PARTITION BY user_id 
+            ORDER BY event_timestamp 
+            ROWS UNBOUNDED PRECEDING
+        ) AS session_seq
+    FROM gap_detection
+),
+session_aggregation AS (
+    -- Aggregate events by (user_id, session_seq) to compute session metrics
+    SELECT
+        user_id,
+        session_seq,
+        -- Session temporal bounds
+        MIN(event_timestamp) AS session_start,
+        MAX(event_timestamp) AS session_end,
+        -- Session duration in seconds (cast to bigint for consistency)
+        EXTRACT(EPOCH FROM (MAX(event_timestamp) - MIN(event_timestamp)))::bigint AS duration_sec,
+        -- Event count
+        COUNT(*) AS events_count
+    FROM session_assignment
+    GROUP BY user_id, session_seq
+)
+SELECT
+    user_id,
+    -- Construct stable session identifier: user_id:session_seq
+    user_id || ':' || session_seq AS session_id,
+    session_start,
+    session_end,
+    duration_sec,
+    events_count
+FROM session_aggregation
+{% if params.min_events_per_session %}
+-- Optional: filter out sessions with too few events
+WHERE events_count >= {{ params.min_events_per_session }}
+{% endif %}
+ORDER BY user_id, session_start
+;
+
+
+-- =============================================================================
+-- CREATE INDEXES FOR EFFICIENT QUERIES
+-- =============================================================================
+
+-- Index on user_id for user-level aggregations
+CREATE INDEX IF NOT EXISTS ix_interim_sessions_user_id 
+ON {{ schemas.interim }}.sessions (user_id);
+
+-- Index on session_start for temporal queries
+CREATE INDEX IF NOT EXISTS ix_interim_sessions_start 
+ON {{ schemas.interim }}.sessions (session_start);
+
+-- Index on session_end for temporal range queries
+CREATE INDEX IF NOT EXISTS ix_interim_sessions_end 
+ON {{ schemas.interim }}.sessions (session_end);
+
+-- Composite index on (user_id, session_start) for user timeline queries
+CREATE INDEX IF NOT EXISTS ix_interim_sessions_user_start 
+ON {{ schemas.interim }}.sessions (user_id, session_start);
+

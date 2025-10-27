@@ -1,0 +1,125 @@
+-- sql/processed/clustering_dataset.sql.j2
+-- Purpose: Build processed clustering dataset from features.user_features
+-- Inputs: features.user_features
+-- Output: processed.clustering_dataset (TABLE)
+--
+-- Required Jinja2 context:
+--   schemas.features: features schema name
+--   schemas.processed: processed schema name
+--   params.id_column: identifier column (e.g., 'user_id')
+--   params.numeric_features: list of numeric column names to include
+--   params.scaler: 'standard' | 'minmax' | 'robust' | 'none'
+--   params.normalize_l2: true | false (optional L2 normalization)
+--
+-- Processing steps:
+--   1. Select only numeric features from features.user_features
+--   2. Apply scaling transformation per params.scaler config
+--   3. Optionally apply L2 normalization (if params.normalize_l2 == true)
+--   4. Create indexes for efficient querying
+--
+-- =============================================================================
+-- DEFENSIVE SCHEMA CREATION
+-- =============================================================================
+
+CREATE SCHEMA IF NOT EXISTS {{ schemas.processed }};
+
+
+-- =============================================================================
+-- DROP EXISTING TABLE (for idempotency)
+-- =============================================================================
+
+DROP TABLE IF EXISTS {{ schemas.processed }}.clustering_dataset CASCADE;
+
+
+-- =============================================================================
+-- BUILD processed.clustering_dataset TABLE WITH SCALING
+-- =============================================================================
+
+CREATE TABLE {{ schemas.processed }}.clustering_dataset AS
+WITH src AS (
+    -- Source: feature table with all user features
+    SELECT
+        {{ params.id_column }}
+        {% for feature in params.numeric_features %}
+        , {{ feature }}
+        {% endfor %}
+    FROM {{ schemas.features }}.user_features
+),
+scaled AS (
+    -- Apply scaling transformation based on params.scaler setting
+    SELECT
+        {{ params.id_column }}
+        {% for feature in params.numeric_features %}
+        {% if params.scaler == 'standard' %}
+        -- Standard scaling: (x - mean) / stddev
+        , ({{ feature }} - AVG({{ feature }}) OVER ()) / 
+          NULLIF(STDDEV_SAMP({{ feature }}) OVER (), 0) AS {{ feature }}
+        {% elif params.scaler == 'minmax' %}
+        -- Min-max scaling: (x - min) / (max - min)
+        , ({{ feature }} - MIN({{ feature }}) OVER ()) / 
+          NULLIF((MAX({{ feature }}) OVER () - MIN({{ feature }}) OVER ()), 0) AS {{ feature }}
+        {% elif params.scaler == 'robust' %}
+        -- Robust scaling: (x - median) / IQR
+        , ({{ feature }} - PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY {{ feature }}) OVER ()) / 
+          NULLIF((PERCENTILE_CONT(0.75) WITHIN GROUP (ORDER BY {{ feature }}) OVER () - 
+                  PERCENTILE_CONT(0.25) WITHIN GROUP (ORDER BY {{ feature }}) OVER ()), 0) AS {{ feature }}
+        {% else %}
+        -- No scaling (identity transformation)
+        , {{ feature }} AS {{ feature }}
+        {% endif %}
+        {% endfor %}
+    FROM src
+)
+{% if params.normalize_l2 %}
+,
+l2_normalized AS (
+    -- L2 normalization: divide each feature by the L2 norm across all features
+    SELECT
+        {{ params.id_column }}
+        {% for feature in params.numeric_features %}
+        , {{ feature }} / NULLIF(
+            SQRT(
+                {% for f in params.numeric_features %}
+                POWER(COALESCE({{ f }}, 0), 2){% if not loop.last %} + {% endif %}
+                {% endfor %}
+            ), 0
+        ) AS {{ feature }}
+        {% endfor %}
+    FROM scaled
+)
+{% endif %}
+
+-- Final SELECT with appropriate coalescing for NULL values
+SELECT
+    {{ params.id_column }}
+    {% for feature in params.numeric_features %}
+    -- Coalesce to 0 for NULL values (typically from scaling zero-variance features)
+    , COALESCE({{ feature }}, 0) AS {{ feature }}
+    {% endfor %}
+{% if params.normalize_l2 %}
+FROM l2_normalized
+{% else %}
+FROM scaled
+{% endif %}
+;
+
+
+-- =============================================================================
+-- CREATE INDEXES FOR EFFICIENT QUERIES
+-- =============================================================================
+
+-- Primary index on identifier column for lookups
+CREATE INDEX IF NOT EXISTS ix_processed_clustering_dataset_user_id 
+ON {{ schemas.processed }}.clustering_dataset ({{ params.id_column }});
+
+
+-- =============================================================================
+-- SUCCESS MESSAGE
+-- =============================================================================
+
+-- Table processed.clustering_dataset created successfully
+-- Scaling method: {{ params.scaler }}
+-- L2 normalization: {{ params.normalize_l2 }}
+-- Features: {{ params.numeric_features | length }} numeric columns
+
+

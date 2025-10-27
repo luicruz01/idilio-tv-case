@@ -1,0 +1,3 @@
+Cluster,Size,Size %,play_30d_mean,sessions_30d_mean,avg_session_duration_30d_mean,unique_active_days_30d_mean,next_rate_30d_mean,pauses_per_play_30d_mean,rfm_recency_days_mean,country_top,device_top,language_top,subscription_type_top
+0,4824,96.5%,0.20854063018242122,0.15339966832504145,150.59978964401293,0.15029021558872305,0.0,0.3967098166127292,83.09612773426446,mexico,android,es,none
+1,176,3.5%,9.107954545454545,5.886363636363637,271.87210227272726,2.6704545454545454,0.0,0.3861274859608134,15.17846035623632,mexico,android,es,none

@@ -1,0 +1,39 @@
+-- sql/raw/ingest_users.sql.j2
+-- Purpose: Load user data from CSV into raw.users table
+-- Container path: /data/raw/idilio_user_data.csv
+-- Expectations: CSV with header, comma-separated, standard quoting
+
+COPY raw.users (
+    user_id,
+    signup_date,
+    age,
+    gender,
+    country,
+    device,
+    os_version,
+    app_version,
+    language,
+    acquisition_channel,
+    subscription_type,
+    last_active_date,
+    churned_30d,
+    sessions_7d,
+    views,
+    likes,
+    avg_watch_time_sec,
+    credits_purchased,
+    credits_spent,
+    episodes_completed,
+    top_show_id,
+    top_show_title,
+    top_show_genre,
+    top_show_launch_date,
+    top_show_episode_count
+)
+FROM '/data/raw/idilio_user_data.csv'
+WITH (
+    FORMAT CSV,
+    HEADER true,
+    DELIMITER ','
+);
+

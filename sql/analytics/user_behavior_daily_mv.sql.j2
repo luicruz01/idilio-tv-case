@@ -1,0 +1,156 @@
+-- sql/analytics/user_behavior_daily_mv.sql.j2
+-- Purpose: Daily user metrics for downstream KPIs & dashboards
+-- Type: MATERIALIZED VIEW (for performance and consistency)
+-- Upstream: interim.merged_events, interim.sessions, stg.users
+-- Output: analytics.user_behavior_daily_mv
+--
+-- Required Jinja2 context:
+--   schemas.raw: raw schema name
+--   schemas.stg: staging schema name
+--   schemas.interim: interim schema name
+--   schemas.features: features schema name
+--   schemas.processed: processed schema name
+--   schemas.analytics: analytics schema name
+--   params.event_counts: list of event types to count (e.g., ['app_open', 'content_play', ...])
+--
+-- Grain: (event_date, user_id)
+-- Metrics per user per day:
+--   - Event counts by type (app_open, content_play, content_pause, content_next, exit_player)
+--   - Total events for the day
+--   - Unique active days (always 1 at daily grain, kept for consistency)
+--   - Session metrics: sessions, avg_session_duration_sec, p95_session_duration_sec, events_per_session
+--   - User profile categoricals: country, device, language, subscription_type
+--
+-- Refresh policy: Use REFRESH MATERIALIZED VIEW CONCURRENTLY when possible
+-- Indexes: event_date, user_id for efficient filtering and joins
+
+-- =============================================================================
+-- DEFENSIVE SCHEMA CREATION
+-- =============================================================================
+
+CREATE SCHEMA IF NOT EXISTS {{ schemas.analytics }};
+
+
+-- =============================================================================
+-- DROP EXISTING MATERIALIZED VIEW (for idempotency)
+-- =============================================================================
+
+DROP MATERIALIZED VIEW IF EXISTS {{ schemas.analytics }}.user_behavior_daily_mv CASCADE;
+
+
+-- =============================================================================
+-- BUILD analytics.user_behavior_daily_mv MATERIALIZED VIEW
+-- =============================================================================
+
+CREATE MATERIALIZED VIEW {{ schemas.analytics }}.user_behavior_daily_mv AS
+WITH events_daily AS (
+    -- Aggregate events per user per day
+    SELECT
+        user_id,
+        event_date,
+        -- Total events for the day
+        COUNT(*) AS events_total,
+        -- Unique active days (always 1 at daily grain, kept for consistency)
+        1 AS unique_active_days,
+        {% for event_type in params.event_counts %}
+        -- {{ event_type }} count
+        SUM(CASE WHEN event_type = '{{ event_type }}' THEN 1 ELSE 0 END) AS {{ event_type.replace('content_', '').replace('_', '') }}_count
+        {%- if not loop.last %},{% endif %}
+        {% endfor %}
+    FROM {{ schemas.interim }}.merged_events
+    GROUP BY user_id, event_date
+),
+sessions_daily AS (
+    -- Aggregate session metrics per user per day
+    -- Use session_start date to assign sessions to days
+    SELECT
+        user_id,
+        DATE(session_start) AS event_date,
+        -- Session counts
+        COUNT(*) AS sessions,
+        -- Average session duration in seconds
+        AVG(duration_sec)::numeric(10, 2) AS avg_session_duration_sec,
+        -- 95th percentile session duration in seconds
+        PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY duration_sec)::numeric(10, 2) AS p95_session_duration_sec,
+        -- Average events per session
+        AVG(events_count)::numeric(10, 2) AS events_per_session
+    FROM {{ schemas.interim }}.sessions
+    GROUP BY user_id, DATE(session_start)
+),
+user_profiles AS (
+    -- Get user profile categoricals from staging
+    SELECT
+        user_id,
+        country,
+        device,
+        language,
+        subscription_type
+    FROM {{ schemas.stg }}.users
+)
+
+-- =============================================================================
+-- FINAL SELECT: JOIN ALL DAILY METRICS
+-- =============================================================================
+
+SELECT
+    e.event_date,
+    e.user_id,
+    
+    -- User profile categoricals
+    u.country,
+    u.device,
+    u.language,
+    u.subscription_type,
+    
+    -- Event metrics
+    e.events_total,
+    e.unique_active_days,
+    
+    -- Event type counts
+    {% for event_type in params.event_counts %}
+    e.{{ event_type.replace('content_', '').replace('_', '') }}_count
+    {%- if not loop.last %},{% endif %}
+    {% endfor %},
+    
+    -- Session metrics (NULL-safe defaults)
+    COALESCE(s.sessions, 0) AS sessions,
+    s.avg_session_duration_sec,
+    s.p95_session_duration_sec,
+    s.events_per_session
+
+FROM events_daily e
+
+-- Join session metrics (left join to handle days with events but no completed sessions)
+LEFT JOIN sessions_daily s ON s.user_id = e.user_id AND s.event_date = e.event_date
+
+-- Join user profiles (left join to handle missing user metadata)
+LEFT JOIN user_profiles u ON u.user_id = e.user_id
+;
+
+
+-- =============================================================================
+-- CREATE INDEXES FOR EFFICIENT QUERIES
+-- =============================================================================
+
+-- Index on event_date for time-based filtering
+CREATE INDEX IF NOT EXISTS ix_ubd_event_date 
+ON {{ schemas.analytics }}.user_behavior_daily_mv (event_date);
+
+-- Index on user_id for user-level queries
+CREATE INDEX IF NOT EXISTS ix_ubd_user_id 
+ON {{ schemas.analytics }}.user_behavior_daily_mv (user_id);
+
+-- Composite index for date + user filtering
+CREATE INDEX IF NOT EXISTS ix_ubd_date_user 
+ON {{ schemas.analytics }}.user_behavior_daily_mv (event_date, user_id);
+
+
+-- =============================================================================
+-- SUCCESS MESSAGE
+-- =============================================================================
+
+-- Materialized view analytics.user_behavior_daily_mv created successfully
+-- Grain: (event_date, user_id) - one row per user per active day
+-- Refresh using: REFRESH MATERIALIZED VIEW CONCURRENTLY analytics.user_behavior_daily_mv
+-- Use cases: Daily KPI dashboards, cohort analysis, time-series analysis
+

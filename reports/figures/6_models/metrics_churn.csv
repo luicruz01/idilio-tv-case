@@ -1,0 +1,2 @@
+target,n_total,n_positive,n_negative,positive_rate,baseline_accuracy,evaluated_at
+churn,5000,3132,1868,0.6264,0.6264,2025-10-26T17:30:45.183528
